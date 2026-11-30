@@ -1,0 +1,242 @@
+--- /tmp/claude-0/-home-user-AI-Course-Project/2d85f8a7-2ca1-566e-8f89-5ae49dc252e2/scratchpad/site-orig/app.js	2026-11-30 22:32:09.020292371 +0000
++++ /tmp/claude-0/-home-user-AI-Course-Project/2d85f8a7-2ca1-566e-8f89-5ae49dc252e2/scratchpad/site/app.js	2026-11-30 22:33:08.219363662 +0000
+@@ -60,7 +60,7 @@
+ const isDemo = !!window.HALFSIES_DEMO;
+ 
+ /* ---------- state ---------- */
+-const state = { group: null, me: null, tab: "expenses", who: "all", loadError: null };
++const state = { group: null, me: null, tab: "expenses", who: "all", owes: "mine", showPaid: false, loadError: null };
+ const G = () => state.group;
+ const money = (p) => new Intl.NumberFormat("en-GB", { style: "currency", currency: G()?.currency || "GBP" }).format(p / 100);
+ const symbol = () => new Intl.NumberFormat("en-GB", { style: "currency", currency: G()?.currency || "GBP" }).formatToParts(0).find((x) => x.type === "currency").value;
+@@ -202,6 +202,52 @@
+   return { total, myShare };
+ }
+ 
++/*
++ * One line per person per expense: "Becca owes Cynthia £24.25 for House Groceries".
++ * Nothing is merged across expenses or rerouted to other people, so each item can be
++ * marked paid on its own. Payments are matched to items between the same two people:
++ * first a payment of exactly an item's amount (oldest item first), then any money left
++ * over (older or partial payments) goes to that pair's oldest unpaid items.
++ */
++function ledger() {
++  const g = G();
++  const items = [];
++  for (const e of byDate(g.expenses)) {
++    for (const [from, amount] of Object.entries(e.shares)) {
++      if (from === e.paidBy || !(amount > 0)) continue;
++      items.push({ key: `${e.id}:${from}`, exp: e, from, to: e.paidBy, amount, paid: 0, payId: null });
++    }
++  }
++  const pairKey = (a, b) => `${a}>${b}`;
++  const pays = [...g.payments].sort((a, b) => a.createdAt.localeCompare(b.createdAt)).map((p) => ({ ...p, left: p.amount }));
++  const byPair = (list) => {
++    const m = new Map();
++    for (const x of list) {
++      const k = pairKey(x.from, x.to);
++      if (!m.has(k)) m.set(k, []);
++      m.get(k).push(x);
++    }
++    return m;
++  };
++  const itemPairs = byPair(items);
++  for (const [k, ps] of byPair(pays)) {
++    const its = itemPairs.get(k) || [];
++    for (const p of ps) {
++      const d = its.find((i) => i.paid === 0 && i.amount === p.amount);
++      if (d) { d.paid = d.amount; d.payId = p.id; p.left = 0; }
++    }
++    for (const p of ps) {
++      for (const d of its) {
++        if (p.left <= 0) break;
++        const take = Math.min(p.left, d.amount - d.paid);
++        if (take > 0) { d.paid += take; p.left -= take; }
++      }
++    }
++  }
++  for (const d of items) d.left = d.amount - d.paid;
++  return items;
++}
++
+ function renderGroup() {
+   const g = G();
+   const { total, myShare } = totals();
+@@ -242,7 +288,10 @@
+   $$("[data-tab]").forEach((b) => { b.onclick = () => { state.tab = b.dataset.tab; render(); }; });
+   $$("[data-exp]").forEach((b) => { b.onclick = () => openReceipt(b.dataset.exp); });
+   $$("[data-who]").forEach((b) => { b.onclick = () => showBreakdown(b.dataset.who); });
+-  $$("[data-settle]").forEach((b) => { b.onclick = () => openSettle(g.settlements[+b.dataset.settle]); });
++  bindItemButtons();
++  $$("[data-owes]").forEach((b) => { b.onclick = () => { state.owes = b.dataset.owes; render(); }; });
++  const showPaid = $("#show-paid");
++  if (showPaid) showPaid.onclick = () => { state.showPaid = !state.showPaid; render(); };
+   $$("[data-undo]").forEach((b) => {
+     b.onclick = () => act(() => api("DELETE", `/groups/${g.id}/payments/${b.dataset.undo}`), "Payment removed");
+   });
+@@ -287,6 +336,7 @@
+     if (!months.has(k)) months.set(k, []);
+     months.get(k).push(e);
+   }
++  const myItems = new Map(ledger().filter((d) => d.from === state.me).map((d) => [d.exp.id, d]));
+   return `<div class="stack">${[...months].map(([label, list]) => `
+     <span class="eyebrow month">${esc(label)}</span>
+     <div class="list">${list.map((e) => {
+@@ -295,7 +345,11 @@
+       const lent = e.amount - share;
+       const side = iPaid
+         ? (lent > 0 ? `<b class="owed num">+${money(lent)}</b><span class="small muted">you lent</span>` : `<b class="num">${money(0)}</b><span class="small muted">just you</span>`)
+-        : (share > 0 ? `<b class="owe num">${money(share)}</b><span class="small muted">your share</span>` : `<b class="muted">Not in this</b>`);
++        : (share > 0
++          ? (myItems.get(e.id)?.left <= 0
++            ? `<b class="num muted">${money(share)}</b><span class="small owed">✓ paid back</span>`
++            : `<b class="owe num">${money(share)}</b><span class="small muted">your share</span>`)
++          : `<b class="muted">Not in this</b>`);
+       return `<button class="item" data-exp="${e.id}">
+         <span class="cat" data-cat="${esc(e.category)}">${icon(e.category)}</span>
+         <span class="grow"><span class="item-title">${esc(e.description)}</span><br>
+@@ -310,13 +364,7 @@
+   const sorted = [...g.members].sort((a, b) => (g.balances[b.id] || 0) - (g.balances[a.id] || 0));
+   const pays = [...g.payments].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+   return `<div class="stack" style="gap:20px">
+-    <section><span class="eyebrow">Fastest way to settle</span>
+-      ${g.settlements.length ? `<div class="list">${g.settlements.map((s, i) => `
+-        <div class="pay"><span class="av-pair">${avatar(s.from, nameOf(s.from))}<span class="arrow">→</span>${avatar(s.to, nameOf(s.to))}</span><span class="grow"><b>${esc(you(s.from))}</b> ${s.from === state.me ? "pay" : "pays"} <b>${esc(you(s.to))}</b><br>
+-          <span class="num" style="font-weight:600">${money(s.amount)}</span></span>
+-          <button class="btn small" data-settle="${i}">Mark paid</button></div>`).join("")}</div>`
+-        : `<div class="empty">${EMPTY_ART}<h2>Everyone's square</h2><p class="muted">No payments needed right now.</p></div>`}
+-    </section>
++    ${viewOwes()}
+     <section><div class="row between" style="padding:0 2px 8px"><span class="eyebrow">Who's up, who's down</span><button class="link small" id="people">Manage people</button></div>
+       <div class="list">${sorted.map((m) => {
+         const v = g.balances[m.id] || 0;
+@@ -335,6 +383,79 @@
+   </div>`;
+ }
+ 
++/* ---------- item-by-item payments ---------- */
++// The tick/undo control for one person's share of one expense.
++function itemAction(d) {
++  if (d.left <= 0) {
++    return `<span class="paid-tag">✓ Paid</span>${d.payId ? `<button class="link small" data-unmark="${esc(d.payId)}" aria-label="Undo ${esc(nameOf(d.from))}'s payment for ${esc(d.exp.description)}">Undo</button>` : ""}`;
++  }
++  return `<button class="btn small" data-mark="${esc(d.key)}" aria-label="Mark ${esc(nameOf(d.from))}'s ${money(d.left)} for ${esc(d.exp.description)} as paid">Mark paid</button>`;
++}
++
++function bindItemButtons(root = document) {
++  const g = G();
++  $$("[data-mark]", root).forEach((b) => {
++    b.onclick = async () => {
++      const d = ledger().find((x) => x.key === b.dataset.mark);
++      if (!d || d.left <= 0) return render();
++      b.disabled = true;
++      const ok = await act(() => api("POST", `/groups/${g.id}/payments`, { from: d.from, to: d.to, amount: d.left, date: today() }),
++        `${you(d.from)} paid ${you(d.to)} for ${d.exp.description}`);
++      if (!ok) b.disabled = false;
++      else if (sheetOpen() && b.dataset.sheet) openReceipt(d.exp.id);
++    };
++  });
++  $$("[data-unmark]", root).forEach((b) => {
++    b.onclick = async () => {
++      b.disabled = true;
++      const ok = await act(() => api("DELETE", `/groups/${g.id}/payments/${b.dataset.unmark}`), "Marked as not paid");
++      if (!ok) b.disabled = false;
++      else if (sheetOpen() && b.dataset.sheet) openReceipt(b.dataset.sheet);
++    };
++  });
++}
++
++function viewOwes() {
++  const all = ledger();
++  const mineOnly = state.owes === "mine";
++  const scoped = mineOnly ? all.filter((d) => d.from === state.me || d.to === state.me) : all;
++  const paidCount = scoped.filter((d) => d.left <= 0).length;
++  const shown = state.showPaid ? scoped : scoped.filter((d) => d.left > 0);
++
++  // One card per "who pays whom", listing only the expenses those two actually shared.
++  const pairs = new Map();
++  for (const d of shown) {
++    const k = `${d.from}>${d.to}`;
++    if (!pairs.has(k)) pairs.set(k, { from: d.from, to: d.to, items: [] });
++    pairs.get(k).items.push(d);
++  }
++  const left = (p) => p.items.reduce((a, d) => a + d.left, 0);
++  const cards = [...pairs.values()].sort((a, b) =>
++    (b.from === state.me) - (a.from === state.me) || left(b) - left(a) || nameOf(a.from).localeCompare(nameOf(b.from)));
++
++  const filter = `<div class="chips" role="group" aria-label="Whose payments to show">
++    <button class="chip" data-owes="mine" aria-pressed="${mineOnly}">Just mine</button>
++    <button class="chip" data-owes="all" aria-pressed="${!mineOnly}">Everyone</button>
++  </div>`;
++  const toggle = paidCount ? `<button class="link small" id="show-paid" style="align-self:flex-start">${state.showPaid ? "Hide" : "Show"} paid items (${paidCount})</button>` : "";
++
++  const body = cards.length ? cards.map((p) => {
++    const rem = left(p);
++    return `<div class="list owes-card">
++      <div class="pay owes-head"><span class="av-pair">${avatar(p.from, nameOf(p.from))}<span class="arrow">→</span>${avatar(p.to, nameOf(p.to))}</span>
++        <span class="grow"><b>${esc(you(p.from))}</b> ${p.from === state.me ? "owe" : "owes"} <b>${esc(you(p.to))}</b></span>
++        <span class="num ${rem > 0 ? "owe" : "owed"}" style="font-weight:600">${rem > 0 ? money(rem) : "Settled"}</span></div>
++      ${p.items.map((d) => `<div class="pay owes-item${d.left <= 0 ? " is-paid" : ""}">
++        <span class="cat" data-cat="${esc(d.exp.category)}">${icon(d.exp.category)}</span>
++        <span class="grow"><span class="item-title">${esc(d.exp.description)}</span><br>
++          <span class="small muted">${shortDate(d.exp.date)} · <span class="num">${money(d.amount)}</span>${d.paid > 0 && d.left > 0 ? ` · <span class="num">${money(d.left)}</span> left` : ""}</span></span>
++        <span class="owes-act">${itemAction(d)}</span></div>`).join("")}
++    </div>`;
++  }).join("") : `<div class="empty">${EMPTY_ART}<h2>${mineOnly ? "You're all paid up" : "Everyone's paid up"}</h2><p class="muted">Nothing left to pay right now.</p></div>`;
++
++  return `<section class="stack" style="gap:12px"><span class="eyebrow">Who owes what, item by item</span>${filter}${body}${toggle}</section>`;
++}
++
+ /* ---------- breakdown ---------- */
+ function bars(rows) {
+   const total = rows.reduce((a, [, v]) => a + v, 0) || 1;
+@@ -431,6 +552,7 @@
+   if (!e) return;
+   const rows = Object.entries(e.shares).sort((a, b) => b[1] - a[1]);
+   const how = { equal: "Split equally", exact: "Split by exact amounts", percent: "Split by percentage", shares: "Split by shares" }[e.mode];
++  const owed = ledger().filter((d) => d.exp.id === id);
+   openSheet(`
+     <div class="sheet-head"><span class="row"><span class="cat">${icon(e.category)}</span><span class="eyebrow">${esc(CATS[e.category][0])}</span></span><button class="close" aria-label="Close" data-close>✕</button></div>
+     <article class="receipt">
+@@ -441,10 +563,16 @@
+       <hr class="r-rule">
+       <div class="r-line r-total"><span>TOTAL</span><span>${money(e.amount)}</span></div>
+     </article>
++    ${owed.length ? `<section class="stack" style="gap:8px"><span class="eyebrow">Paid back to ${esc(you(e.paidBy))}?</span>
++      <div class="list">${owed.map((d) => `<div class="pay owes-item${d.left <= 0 ? " is-paid" : ""}">
++        ${avatar(d.from, nameOf(d.from))}<span class="grow"><b>${esc(you(d.from))}</b><br><span class="small muted num">${money(d.amount)}${d.paid > 0 && d.left > 0 ? ` · ${money(d.left)} left` : ""}</span></span>
++        <span class="owes-act">${itemAction(d)}</span></div>`).join("")}</div></section>` : ""}
+     <div class="sheet-actions" id="r-actions">
+       <button class="btn ghost" id="r-edit">Edit</button>
+       <button class="btn danger" id="r-del">Delete</button>
+     </div>`);
++  $$("[data-mark], [data-unmark]", $("#sheet-root")).forEach((b) => { b.dataset.sheet = id; });
++  bindItemButtons($("#sheet-root"));
+   $("#r-edit").onclick = () => openExpense(e);
+   $("#r-del").onclick = () => {
+     $("#r-actions").innerHTML = `<p class="grow small" style="flex-basis:100%">Delete “${esc(e.description)}” for everyone?</p>
+@@ -574,24 +702,6 @@
+   if (!existing) $("#x-amt").focus();
+ }
+ 
+-function openSettle(s) {
+-  const g = G();
+-  openSheet(`
+-    <div class="sheet-head"><h2>Record a payment</h2><button class="close" type="button" aria-label="Close" data-close>✕</button></div>
+-    <form id="settle" class="stack" autocomplete="off">
+-      <p>${esc(you(s.from))} paid ${esc(you(s.to))}</p>
+-      <div class="amount-field"><b>${esc(symbol())}</b><input id="s-amt" inputmode="decimal" aria-label="Amount" value="${(s.amount / 100).toFixed(2)}"></div>
+-      <p class="muted small">This only records the payment here. The money itself is sent outside the app.</p>
+-      <button class="btn gold wide">Record payment</button>
+-    </form>`);
+-  $("#settle").onsubmit = async (ev) => {
+-    ev.preventDefault();
+-    const amount = toPence($("#s-amt").value);
+-    if (!(amount > 0)) return toast("Enter an amount above zero.");
+-    if (await act(() => api("POST", `/groups/${g.id}/payments`, { from: s.from, to: s.to, amount, date: today() }), "Payment recorded")) closeSheet();
+-  };
+-}
+-
+ function openPeople() {
+   const g = G();
+   openSheet(`
